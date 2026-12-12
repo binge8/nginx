@@ -1,0 +1,139 @@
+name: nginx
+
+on:
+  repository_dispatch:
+    types: [Update-Nginx, nginx] # Update-Nginx=外部定时触发检测；nginx=直接强制构建
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 跳过更新检测，强制构建并推送镜像
+        type: boolean
+        default: false
+  #schedule:
+  #  - cron: 58 15 * * *
+
+env:
+  DOCKER_BUILD_CHECKS_ANNOTATIONS: false
+  DOCKER_BUILD_SUMMARY: false
+  DOCKER_BUILD_RECORD_UPLOAD: false
+  IMAGE_REPO: library/nginx
+  IMAGE_TAG: alpine
+
+jobs:
+  # ============ 第一阶段：检测上游是否有更新 ============
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      need_build: ${{ steps.decide.outputs.need_build }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: 获取镜像 Digest（Registry v2，不拉取整层）
+        id: getHash
+        if: github.event.action != 'nginx' && inputs.force_build != true && inputs.force_build != 'true'
+        run: |
+          TOKEN=$(curl -fsSL \
+            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${IMAGE_REPO}:pull" \
+            | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+          DIGEST=$(curl -fsSL -D - -o /dev/null \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.docker.distribution.manifest.v2+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.oci.image.index.v1+json" \
+            "https://registry-1.docker.io/v2/${IMAGE_REPO}/manifests/${IMAGE_TAG}" \
+            | grep -i "docker-content-digest" | tr -d '\r' | awk '{print $2}')
+          echo "commitHash=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: 比较 Hash
+        id: cacheHash
+        if: github.event.action != 'nginx' && inputs.force_build != true && inputs.force_build != 'true'
+        uses: actions/cache@v5
+        with:
+          path: .commitHash
+          key: HEAD-${{ steps.getHash.outputs.commitHash }}
+
+      - name: 判断是否需要构建
+        id: decide
+        env:
+          FORCE: ${{ github.event.action == 'nginx' || inputs.force_build == true || inputs.force_build == 'true' }}
+          HIT: ${{ steps.cacheHash.outputs.cache-hit }}
+          DIGEST: ${{ steps.getHash.outputs.commitHash }}
+        run: |
+          echo "调试: action='${{ github.event.action }}' inputs.force_build='${{ inputs.force_build }}' event.inputs.force_build='${{ github.event.inputs.force_build }}' FORCE=$FORCE HIT=$HIT"
+          if [ "$FORCE" = "true" ]; then
+            echo "need_build=true" >> "$GITHUB_OUTPUT"
+            echo "触发方式：强制构建"
+          elif [ "$HIT" = "true" ]; then
+            echo "need_build=false" >> "$GITHUB_OUTPUT"
+            echo "上游 Digest 未变化，跳过构建"
+          elif [ -n "$DIGEST" ]; then
+            echo "need_build=true" >> "$GITHUB_OUTPUT"
+            echo "检测到新 Digest：$DIGEST"
+            printf '%s\n' "$DIGEST" | tee .commitHash
+          else
+            echo "need_build=false" >> "$GITHUB_OUTPUT"
+            echo "::error::获取上游 Digest 失败"
+            exit 1
+          fi
+
+      - name: 删除旧运行记录
+        if: always()
+        uses: Mattraks/delete-workflow-runs@main
+        with:
+          token: ${{ secrets.RELEASES_TOKEN }}
+          repository: ${{ github.repository }}
+          retain_days: 5
+          keep_minimum_runs: 3
+
+  # ============ 第二阶段：仅在需要时构建多架构镜像 ============
+  build:
+    needs: check
+    if: needs.check.outputs.need_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Login to DockerHub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and push
+        id: build_push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64,linux/arm/v6,linux/arm/v7,linux/386,linux/ppc64le,linux/s390x
+          push: true
+          tags: bin20088/nginx:1.1,bin20088/nginx:latest
+
+  # ============ 第三阶段：整条流水线只发一条汇总通知 ============
+  notify:
+    needs: [check, build]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 汇总流水线状态
+        run: |
+          if [ "${{ needs.check.result }}" != "success" ]; then
+            echo "STATUS=❌ Nginx 更新检测失败" >> "$GITHUB_ENV"
+          elif [ "${{ needs.check.outputs.need_build }}" != "true" ]; then
+            echo "STATUS=✅ Nginx 无更新 | 暂停构建" >> "$GITHUB_ENV"
+          elif [ "${{ needs.build.result }}" = "success" ]; then
+            echo "STATUS=✅ Nginx 构建成功" >> "$GITHUB_ENV"
+          else
+            echo "STATUS=❌ Nginx 构建失败" >> "$GITHUB_ENV"
+          fi
+      - name: 推送通知
+        uses: binge8/qw-nf@v1
+        with:
+          status: ${{ env.STATUS }}
+          corp-id: ${{ secrets.CORP_ID }}
+          corp-secret: ${{ secrets.CORP_SECRET }}
+          agent-id: ${{ secrets.AGENT_ID }}
+          proxy-url: ${{ secrets.PROXY_URL }}
+          proxy-token: ${{ secrets.PROXY_TOKEN }}
